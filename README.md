@@ -28,18 +28,58 @@
 
 ## Instalación
 
+### Instalador rápido (recomendado)
+
 ```bash
-pip install -e .
+./install.sh
 ```
 
-Si tu usuario no tiene permisos de lectura/escritura sobre `/dev/hidraw*`, configura la regla `udev`:
+El script es idempotente y detecta automáticamente el entorno:
+
+- **En sistemas con Nix / NixOS:** instala el paquete reproducible del flake (`path:.#default` con soporte PDF vía `pypdfium2` + `pillow`) en tu perfil de Nix y enlaza el plugin global de `agy` en `~/.gemini/config/plugins/myhp`.
+- **En distribuciones sin Nix (Ubuntu/Debian, Arch, Fedora, etc.):** instala `myhp[pdf]` usando el primer gestor disponible en orden `uv tool` → `pipx` → `python3 -m venv` (`~/.local/share/myhp/venv`) y enlaza el plugin global de `agy`.
+
+Opciones útiles de `./install.sh`:
+
+- `--no-pdf`: instala la variante ligera sin `pypdfium2` ni `pillow` (`#minimal` en Nix; sin extra `[pdf]` fuera de Nix).
+- `--cli-only`: instala únicamente el CLI `myhp`.
+- `--skill-only`: enlaza únicamente el plugin/skill global de `agy`.
+- `--udev`: aplica la regla `udev` en Linux estándar (con `sudo`) o muestra el bloque declarativo para NixOS (sin `sudo`).
+- `--uninstall`: desinstala el CLI y el enlace del plugin global.
+
+### Nix Flakes (uso directo)
+
+```bash
+nix run . -- info            # Ejecutar sin instalar
+nix profile add .#default    # Instalar con soporte PDF (o .#minimal sin PDF)
+nix develop                  # Entorno de desarrollo (Python, pytest, poppler, imagemagick)
+```
+
+### Permisos USB (`udev`)
+
+Si tu usuario no tiene permisos de lectura/escritura sobre `/dev/hidraw*`, configura las reglas `udev` para los cuatro IDs USB de HP Prime (`0141`/`0441` para G1 y `1541`/`2441` para G2):
+
+**Ubuntu / Arch / Fedora (o `./install.sh --udev`):**
 
 ```bash
 sudo tee /etc/udev/rules.d/99-hp-prime.rules << 'EOF'
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0141", MODE="0666"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0441", MODE="0666"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="1541", MODE="0666"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="2441", MODE="0666"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+**NixOS (`configuration.nix`):**
+
+```nix
+services.udev.extraRules = ''
+  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0141", MODE="0666"
+  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0441", MODE="0666"
+  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="1541", MODE="0666"
+  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="2441", MODE="0666"
+'';
 ```
 
 ---

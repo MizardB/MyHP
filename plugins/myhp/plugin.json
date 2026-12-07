@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "myhp",
+  "displayName": "MyHP — HP Prime CLI",
+  "version": "0.1.0",
+  "description": "Controla y transfiere notas, programas PPL/MicroPython, galerías de imágenes y PDFs a calculadoras HP Prime (G1 / G2) en Linux mediante myhp."
+}
