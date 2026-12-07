@@ -12,6 +12,12 @@ from pathlib import Path
 from myhp.apps import build_app_directory, build_app_packet, build_gallery_app_directory
 from myhp.formats import PrimeFileType, sanitize_note_name, sanitize_program_name
 from myhp.images import png_icon, png_to_ppl
+from myhp.pdf import (
+    DEFAULT_PDF_DPI,
+    SAFE_MAX_PIXELS,
+    enforce_image_pixel_limit,
+    render_pdfs_to_images,
+)
 from myhp.usb import PrimeDevice, find_prime_devices
 
 
@@ -31,6 +37,35 @@ def _get_target_device(device_arg: str | None) -> PrimeDevice | None:
         return PrimeDevice(target.hidraw_path, model_hint=target.model_name)
 
     return PrimeDevice(devs[0].hidraw_path, model_hint=devs[0].model_name)
+
+
+def _verify_app_installed(
+    safe_name: str,
+    device_arg: str | None = None,
+    initial_wait_s: float = 3.0,
+    retries: int = 3,
+    retry_interval_s: float = 2.5,
+) -> bool:
+    """Wait for flash consolidation / USB re-enumeration and check Apps catalog."""
+    time.sleep(initial_wait_s)
+    target_name = safe_name.lower()
+    for attempt in range(retries):
+        if attempt > 0:
+            time.sleep(retry_interval_s)
+        devs = find_prime_devices()
+        if not devs:
+            continue
+        target_dev = next((d for d in devs if d.hidraw_path == device_arg), devs[0]) if device_arg else devs[0]
+        try:
+            with PrimeDevice(target_dev.hidraw_path, model_hint=target_dev.model_name) as chk:
+                if any(
+                    item.file_type == PrimeFileType.APP and item.name.lstrip("&").lower() == target_name
+                    for item in chk.list_content()
+                ):
+                    return True
+        except (OSError, TimeoutError, RuntimeError):
+            pass
+    return False
 
 
 def cmd_send_note(args: argparse.Namespace) -> int:
@@ -145,25 +180,10 @@ def cmd_send_image(args: argparse.Namespace) -> int:
                 # The HP Prime re-indexes and may re-enumerate its USB interface.
                 # Explicitly close the previous descriptor so a clean session can be established.
                 prime.close()
-                installed = False
-                for _ in range(12):
-                    time.sleep(1.0)
-                    devs = find_prime_devices()
-                    if not devs:
-                        continue
-                    try:
-                        with PrimeDevice(devs[0].hidraw_path) as chk:
-                            if any(
-                                item.file_type == PrimeFileType.APP and item.name.lstrip("&").lower() == safe_name.lower()
-                                for item in chk.list_content()
-                            ):
-                                installed = True
-                                break
-                    except Exception:
-                        pass
+                installed = _verify_app_installed(safe_name, device_arg=args.device)
                 if not installed:
                     print(
-                        f"El paquete de '{safe_name}' se transmitió ({chunks} paquetes HID), "
+                        f"El paquete de '{safe_name}' se transmitió y confirmó ({chunks} paquetes HID), "
                         "pero no aparece en el catálogo Apps.",
                         file=sys.stderr,
                     )
@@ -194,29 +214,31 @@ def cmd_send_image(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_send_gallery(args: argparse.Namespace) -> int:
-    """Build and send a native HP Prime Gallery application with one or more images."""
-    safe_name = sanitize_program_name(args.name).upper()
-    icon_bytes: bytes | None = None
-    if getattr(args, "icon", None):
-        icon_path = Path(args.icon)
-        if not icon_path.is_file():
-            print(f"Error: No existe el archivo de icono '{args.icon}'.", file=sys.stderr)
-            return 1
-        icon_bytes = icon_path.read_bytes()
+def _resolve_icon_bytes(icon_arg: str | None) -> bytes | None:
+    """Read optional PNG icon bytes or raise FileNotFoundError."""
+    if not icon_arg:
+        return None
+    icon_path = Path(icon_arg)
+    if not icon_path.is_file():
+        raise FileNotFoundError(f"No existe el archivo de icono '{icon_arg}'.")
+    return icon_path.read_bytes()
 
-    has_output = bool(getattr(args, "output", None))
-    temp_dir_obj: tempfile.TemporaryDirectory | None = None
-    if has_output:
-        output_dir = Path(args.output)
-    else:
-        temp_dir_obj = tempfile.TemporaryDirectory()
-        output_dir = Path(temp_dir_obj.name)
 
+def _package_and_send_gallery(
+    safe_name: str,
+    images_input: str | Path | list[str | Path],
+    icon_bytes: bytes | None,
+    output_dir: Path,
+    device_arg: str | None,
+    has_output: bool,
+    temp_dir_obj: tempfile.TemporaryDirectory | None,
+    item_label: str = "Imágenes",
+) -> int:
+    """Build a Gallery app directory, pack it, and send/verify it on HP Prime."""
     try:
         app_directory = build_gallery_app_directory(
             safe_name,
-            args.images,
+            images_input,
             icon=icon_bytes,
             output_dir=output_dir,
         )
@@ -226,12 +248,13 @@ def cmd_send_gallery(args: argparse.Namespace) -> int:
         print(f"Error al construir la aplicación de galería: {e}", file=sys.stderr)
         return 1
 
-    # Count images in the app folder
     valid_exts = {".png", ".jpg", ".jpeg", ".bmp"}
-    img_files = [f for f in app_directory.iterdir() if f.is_file() and f.suffix.lower() in valid_exts and f.name != "icon.png"]
+    img_files = [
+        f for f in app_directory.iterdir()
+        if f.is_file() and f.suffix.lower() in valid_exts and f.name != "icon.png"
+    ]
     img_count = len(img_files)
 
-    # Compute total packed size
     try:
         packet = build_app_packet(safe_name, app_directory)
         packed_size = len(packet)
@@ -241,16 +264,15 @@ def cmd_send_gallery(args: argparse.Namespace) -> int:
         print(f"Error al empaquetar la aplicación: {e}", file=sys.stderr)
         return 1
 
-    # Check connection / device
     devs = find_prime_devices()
-    has_target = bool(getattr(args, "device", None))
+    has_target = bool(device_arg)
     if not has_target and not devs and has_output:
         print(f"Aplicación de galería '{safe_name}' creada localmente en {app_directory}.")
-        print(f"Imágenes añadidas: {img_count}")
+        print(f"{item_label} añadidas: {img_count}")
         print(f"Tamaño empaquetado: {packed_size} bytes")
         return 0
 
-    prime = _get_target_device(getattr(args, "device", None))
+    prime = _get_target_device(device_arg)
     if not prime:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
@@ -262,25 +284,10 @@ def cmd_send_gallery(args: argparse.Namespace) -> int:
             # The HP Prime re-indexes and may re-enumerate its USB interface.
             # Explicitly close the previous descriptor so a clean session can be established.
             prime.close()
-            installed = False
-            for _ in range(12):
-                time.sleep(1.0)
-                devs = find_prime_devices()
-                if not devs:
-                    continue
-                try:
-                    with PrimeDevice(devs[0].hidraw_path) as chk:
-                        if any(
-                            item.file_type == PrimeFileType.APP and item.name.lstrip("&").lower() == safe_name.lower()
-                            for item in chk.list_content()
-                        ):
-                            installed = True
-                            break
-                except Exception:
-                    pass
+            installed = _verify_app_installed(safe_name, device_arg=device_arg)
             if not installed:
                 print(
-                    f"El paquete de '{safe_name}' se transmitió ({chunks} paquetes HID), "
+                    f"El paquete de '{safe_name}' se transmitió y confirmó ({chunks} paquetes HID), "
                     "pero no aparece en el catálogo Apps.",
                     file=sys.stderr,
                 )
@@ -288,7 +295,7 @@ def cmd_send_gallery(args: argparse.Namespace) -> int:
                     print(f"Paquete local preparado: {app_directory}", file=sys.stderr)
                 return 3
             print(f"Galería '{safe_name}' instalada con éxito en {prime.hidraw_path} ({chunks} paquetes HID).")
-            print(f"Imágenes añadidas: {img_count}")
+            print(f"{item_label} añadidas: {img_count}")
             print(f"Tamaño empaquetado: {packed_size} bytes")
             print(f"En la calculadora: abre Apps y selecciona {safe_name}.")
             if has_output:
@@ -304,6 +311,110 @@ def cmd_send_gallery(args: argparse.Namespace) -> int:
             temp_dir_obj.cleanup()
 
     return 0
+
+
+def cmd_send_gallery(args: argparse.Namespace) -> int:
+    """Build and send a native HP Prime Gallery application with one or more images."""
+    safe_name = sanitize_program_name(args.name).upper()
+    try:
+        icon_bytes = _resolve_icon_bytes(getattr(args, "icon", None))
+    except FileNotFoundError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    has_output = bool(getattr(args, "output", None))
+    temp_dir_obj: tempfile.TemporaryDirectory | None = None
+    if has_output:
+        output_dir = Path(args.output)
+    else:
+        temp_dir_obj = tempfile.TemporaryDirectory()
+        output_dir = Path(temp_dir_obj.name)
+
+    max_pixels = None if getattr(args, "no_limit", False) else getattr(args, "max_pixels", SAFE_MAX_PIXELS)
+    resize_tmp = tempfile.TemporaryDirectory()
+    try:
+        try:
+            checked_images, downscaled_count = enforce_image_pixel_limit(
+                args.images,
+                resize_tmp.name,
+                max_pixels=max_pixels,
+            )
+        except Exception as e:
+            if temp_dir_obj is not None:
+                temp_dir_obj.cleanup()
+            print(f"Error al preparar imágenes de galería: {e}", file=sys.stderr)
+            return 1
+
+        if downscaled_count > 0:
+            print(f"Imágenes ajustadas al límite seguro ({max_pixels} px): {downscaled_count}")
+
+        return _package_and_send_gallery(
+            safe_name=safe_name,
+            images_input=checked_images,
+            icon_bytes=icon_bytes,
+            output_dir=output_dir,
+            device_arg=getattr(args, "device", None),
+            has_output=has_output,
+            temp_dir_obj=temp_dir_obj,
+            item_label="Imágenes",
+        )
+    finally:
+        resize_tmp.cleanup()
+
+
+def cmd_send_pdf(args: argparse.Namespace) -> int:
+    """Render one or more PDFs into PNGs and send them as a native Gallery app."""
+    safe_name = sanitize_program_name(args.name).upper()
+    try:
+        icon_bytes = _resolve_icon_bytes(getattr(args, "icon", None))
+    except FileNotFoundError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    has_output = bool(getattr(args, "output", None))
+    temp_dir_obj: tempfile.TemporaryDirectory | None = None
+    if has_output:
+        output_dir = Path(args.output)
+    else:
+        temp_dir_obj = tempfile.TemporaryDirectory()
+        output_dir = Path(temp_dir_obj.name)
+
+    max_pixels = None if args.no_limit else args.max_pixels
+    pdf_work_dir = tempfile.TemporaryDirectory()
+    try:
+        try:
+            render_res = render_pdfs_to_images(
+                args.pdfs,
+                pdf_work_dir.name,
+                dpi=args.dpi,
+                max_pixels=max_pixels,
+                color=args.color,
+                trim=not args.no_trim,
+            )
+        except Exception as e:
+            if temp_dir_obj is not None:
+                temp_dir_obj.cleanup()
+            print(f"Error al convertir PDF: {e}", file=sys.stderr)
+            return 1
+
+        print(
+            f"PDF convertido ({render_res.backend}, {args.dpi} DPI): "
+            f"{render_res.page_count} página(s), máx. {render_res.max_width}×{render_res.max_height} px"
+            + (f", ajustadas por límite: {render_res.downscaled_count}" if render_res.downscaled_count else "")
+        )
+
+        return _package_and_send_gallery(
+            safe_name=safe_name,
+            images_input=render_res.image_paths,
+            icon_bytes=icon_bytes,
+            output_dir=output_dir,
+            device_arg=getattr(args, "device", None),
+            has_output=has_output,
+            temp_dir_obj=temp_dir_obj,
+            item_label="Páginas",
+        )
+    finally:
+        pdf_work_dir.cleanup()
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -510,9 +621,63 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         help="Uno o más archivos o directorios de imágenes (.png, .jpg, .jpeg, .bmp)",
     )
+    gallery_parser.add_argument(
+        "--max-pixels",
+        type=int,
+        default=SAFE_MAX_PIXELS,
+        help=f"Límite máximo de píxeles por imagen (default: {SAFE_MAX_PIXELS})",
+    )
+    gallery_parser.add_argument(
+        "--no-limit",
+        action="store_true",
+        help="Desactiva el reescalado automático de seguridad",
+    )
     gallery_parser.add_argument("--icon", help="Ruta a un archivo PNG opcional para el icono de la app", default=None)
-    gallery_parser.add_argument("--output", help="Carpeta donde guardar el paquete .hpappdir generado (opcional)", default=None)
+    gallery_parser.add_argument("-o", "--output", help="Carpeta donde guardar el paquete .hpappdir generado (opcional)", default=None)
     gallery_parser.set_defaults(func=cmd_send_gallery)
+
+    # Command: send pdf (Render PDFs and send as Native Gallery application)
+    pdf_parser = send_subparsers.add_parser(
+        "pdf",
+        help="Convierte uno o más PDFs a PNG optimizado y los envía como aplicación de Galería",
+    )
+    pdf_parser.add_argument("name", help="Nombre de la aplicación en la calculadora")
+    pdf_parser.add_argument("pdfs", nargs="+", help="Uno o más archivos PDF de entrada")
+    pdf_parser.add_argument(
+        "--dpi",
+        type=int,
+        default=DEFAULT_PDF_DPI,
+        help=f"Resolución de renderizado en DPI (default: {DEFAULT_PDF_DPI})",
+    )
+    pdf_parser.add_argument(
+        "--max-pixels",
+        type=int,
+        default=SAFE_MAX_PIXELS,
+        help=f"Límite máximo de píxeles por página (default: {SAFE_MAX_PIXELS})",
+    )
+    pdf_parser.add_argument(
+        "--no-limit",
+        action="store_true",
+        help="Desactiva el reescalado de seguridad por límite de píxeles",
+    )
+    pdf_parser.add_argument(
+        "--color",
+        action="store_true",
+        help="Mantiene color RGB en lugar de escala de grises",
+    )
+    pdf_parser.add_argument(
+        "--no-trim",
+        action="store_true",
+        help="Desactiva el recorte automático de márgenes blancos",
+    )
+    pdf_parser.add_argument("--icon", help="Ruta a un archivo PNG opcional para el icono de la app", default=None)
+    pdf_parser.add_argument("-o", "--output", help="Carpeta donde guardar el paquete .hpappdir generado (opcional)", default=None)
+    pdf_parser.add_argument(
+        "-d", "--device",
+        default=argparse.SUPPRESS,
+        help="Ruta explícita al nodo hidraw (ej: /dev/hidraw1)",
+    )
+    pdf_parser.set_defaults(func=cmd_send_pdf)
 
     # Command: list
     list_parser = subparsers.add_parser("list", help="Lista objetos almacenados en la memoria de la calculadora")

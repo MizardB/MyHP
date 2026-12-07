@@ -134,30 +134,23 @@ def build_app_directory(
     return folder
 
 
-def build_gallery_app_directory(
-    name: str,
-    images: str | Path | list[str | Path],
-    icon: bytes | None = None,
-    output_dir: str | Path = ".",
-) -> Path:
-    """Create a native Gallery app directory containing the original PNG/JPG/BMP images."""
-    if not name or len(name.encode("utf-16le")) > 255:
-        raise ValueError("El nombre de la aplicación no es válido")
+VALID_GALLERY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp"}
 
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp"}
+
+def collect_gallery_images(images: str | Path | list[str | Path]) -> list[Path]:
+    """Collect, sort, and deduplicate valid image paths from files or directories."""
     collected_files: list[Path] = []
 
     def _collect_from_path(p: Path) -> list[Path]:
         if p.is_file():
             return [p]
-        elif p.is_dir():
+        if p.is_dir():
             files = [
                 f for f in p.rglob("*")
-                if f.is_file() and f.suffix.lower() in valid_extensions
+                if f.is_file() and f.suffix.lower() in VALID_GALLERY_EXTENSIONS
             ]
             return sorted(files, key=lambda f: f.name.lower())
-        else:
-            raise FileNotFoundError(f"No se encontró el archivo o directorio de imagen: {p}")
+        raise FileNotFoundError(f"No se encontró el archivo o directorio de imagen: {p}")
 
     if isinstance(images, (str, Path)):
         collected_files = _collect_from_path(Path(images))
@@ -170,7 +163,6 @@ def build_gallery_app_directory(
     if not collected_files:
         raise ValueError("No se encontraron imágenes válidas para la galería")
 
-    # Remove duplicates preserving order
     seen = set()
     unique_files: list[Path] = []
     for f in collected_files:
@@ -178,6 +170,20 @@ def build_gallery_app_directory(
         if resolved not in seen:
             seen.add(resolved)
             unique_files.append(f)
+    return unique_files
+
+
+def build_gallery_app_directory(
+    name: str,
+    images: str | Path | list[str | Path],
+    icon: bytes | None = None,
+    output_dir: str | Path = ".",
+) -> Path:
+    """Create a native Gallery app directory containing the original PNG/JPG/BMP images."""
+    if not name or len(name.encode("utf-16le")) > 255:
+        raise ValueError("El nombre de la aplicación no es válido")
+
+    unique_files = collect_gallery_images(images)
 
     safe_name = name.upper()
     folder = Path(output_dir) / f"{safe_name}.hpappdir"

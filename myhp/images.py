@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from pathlib import Path
 
 
 def _png_pixels(data: bytes) -> tuple[int, int, list[tuple[int, int, int]]]:
@@ -205,6 +206,89 @@ def png_to_ppl(
     return source
 
 
+def encode_png(width: int, height: int, rows: list[bytes], color_type: int = 2) -> bytes:
+    """Encode raw scanline rows (each prefixed with filter byte) into a non-interlaced 8-bit PNG."""
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+    png += chunk(b"IEND", b"")
+    return png
+
+
+def image_dimensions(path: Path) -> tuple[int, int] | None:
+    """Read (width, height) from PNG, BMP, or JPEG headers without external dependencies."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+
+    if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+
+    if len(data) >= 26 and data[:2] == b"BM":
+        dib_size = struct.unpack_from("<I", data, 14)[0]
+        if dib_size == 12 and len(data) >= 22:
+            w, h = struct.unpack_from("<HH", data, 18)
+            return (w, h) if w > 0 and h > 0 else None
+        if dib_size >= 40:
+            w, h = struct.unpack_from("<ii", data, 18)
+            h = abs(h)
+            return (w, h) if w > 0 and h > 0 else None
+
+    if len(data) >= 4 and data[:2] == b"\xFF\xD8":
+        pos = 2
+        sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+        while pos + 4 <= len(data):
+            if data[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < len(data) and data[pos] == 0xFF:
+                pos += 1
+            if pos >= len(data):
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if pos + 2 > len(data):
+                break
+            seg_len = struct.unpack_from(">H", data, pos)[0]
+            if seg_len < 2 or pos + seg_len > len(data):
+                break
+            if marker in sof_markers and pos + 7 <= len(data):
+                h, w = struct.unpack_from(">HH", data, pos + 3)
+                return (w, h) if w > 0 and h > 0 else None
+            pos += seg_len
+
+    return None
+
+
+def resize_png_bytes(data: bytes, max_width: int, max_height: int) -> bytes:
+    """Resize a non-interlaced 8-bit PNG in pure Python while preserving grayscale when possible."""
+    width, height, pixels = _png_pixels(data)
+    new_w, new_h, resized = _resize(width, height, pixels, max_width, max_height)
+    is_gray = all(r == g == b for r, g, b in resized)
+    rows: list[bytes] = []
+    if is_gray:
+        for y in range(new_h):
+            row = bytearray([0])
+            row.extend(resized[y * new_w + x][0] for x in range(new_w))
+            rows.append(bytes(row))
+        return encode_png(new_w, new_h, rows, color_type=0)
+
+    for y in range(new_h):
+        row = bytearray([0])
+        for x in range(new_w):
+            row.extend(resized[y * new_w + x])
+        rows.append(bytes(row))
+    return encode_png(new_w, new_h, rows, color_type=2)
+
+
 def png_icon(data: bytes) -> bytes:
     """Resize a PNG to the HP Prime custom-app icon dimensions (73×74)."""
     width, height, pixels = _png_pixels(data)
@@ -224,12 +308,4 @@ def png_icon(data: bytes) -> bytes:
                 row.extend((0, 0, 0, 0))
         rows.append(bytes(row))
 
-    def chunk(kind: bytes, payload: bytes) -> bytes:
-        body = kind + payload
-        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
-
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 73, 74, 8, 6, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
-    png += chunk(b"IEND", b"")
-    return png
+    return encode_png(73, 74, rows, color_type=6)

@@ -12,6 +12,9 @@ license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.9"
 dependencies = []
 
+[project.optional-dependencies]
+pdf = ["pypdfium2>=4.0", "pillow>=10.0"]
+
 [project.scripts]
 myhp = "myhp.cli:main"
 

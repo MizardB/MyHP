@@ -114,6 +114,8 @@ class PrimeDevice:
         self.model_hint = model_hint
         self._fd: Optional[int] = None
         self._seq = 0
+        self._v2_negotiated = False
+        self._v2_msg_id = 4
 
     def open(self) -> None:
         """Open the hidraw device node with read/write access."""
@@ -127,6 +129,8 @@ class PrimeDevice:
                 os.close(self._fd)
             finally:
                 self._fd = None
+                self._v2_negotiated = False
+                self._v2_msg_id = 4
 
     def __enter__(self) -> PrimeDevice:
         self.open()
@@ -222,24 +226,18 @@ class PrimeDevice:
 
         return len(chunks)
 
-    def send_v2_message(
-        self,
-        data: bytes,
-        message_id: int = 4,
-        timeout_s: float = 3.0,
-    ) -> int:
-        """Send data using HP Prime V2 framing (CMD_APP 0xF7 0x03, etc.) and handle ACKs.
-
-        Splits data into V2 chunk reports, transmits them to the calculator,
-        and listens for AckFrame (0xFE 0x01) notifications. Responds with host
-        sync ACK if requested, completing when the Prime confirms receipt
-        (final ACK with sequence 0xFF or final sequence).
-        Returns the number of transmitted chunks.
-        """
+    def _negotiate_v2(self) -> None:
+        """Negotiate HP Prime V2 framing once per open session."""
         if self._fd is None:
             raise RuntimeError("Device not open")
 
-        # 1. Negotiate V2 protocol mode with calculator (FF EC + FD MAX_PROT_VER)
+        # Drain any lingering legacy/control reports before entering V2 mode.
+        while True:
+            r, _, _ = select.select([self._fd], [], [], 0.01)
+            if not r:
+                break
+            os.read(self._fd, 64)
+
         p_v2 = bytearray(65)
         p_v2[1] = 0xFF
         p_v2[2] = 0xEC
@@ -256,13 +254,9 @@ class PrimeDevice:
 
         for _ in range(5):
             r, _, _ = select.select([self._fd], [], [], 0.05)
-            if r:
-                try:
-                    os.read(self._fd, 64)
-                except OSError:
-                    break
-            else:
+            if not r:
                 break
+            os.read(self._fd, 64)
 
         h_ack1 = bytearray(65)
         h_ack1[1] = 0xFE
@@ -271,81 +265,143 @@ class PrimeDevice:
         h_ack1[5:9] = struct.pack("<I", 0x37)
         h_ack1[9:13] = struct.pack("<I", 1)
         self.send_raw(bytes(h_ack1))
+        self._v2_negotiated = True
 
-        chunks = chunk_v2_payload(data, message_id=message_id)
+    @staticmethod
+    def _parse_v2_ack(
+        report: bytes,
+        default_pos: int,
+        default_mid: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Parse an incoming 64-byte HID V2 ACK/NACK frame (0xFE)."""
+        if len(report) < 4 or report[0] != 0xFE:
+            return None
+        cmd = report[1]
+        seq = report[2]
+        p_pos = struct.unpack_from("<I", report, 4)[0] if len(report) >= 8 else default_pos
+        p_mid = struct.unpack_from("<I", report, 8)[0] if len(report) >= 12 else default_mid
+        return cmd, seq, p_pos, p_mid
 
-        # Transmit all V2 chunks to the device
-        for chunk in chunks:
-            self.send_raw(chunk)
-            # Drain/handle any immediate incoming packets if available without blocking
-            r, _, _ = select.select([self._fd], [], [], 0.0)
-            if r:
-                try:
-                    os.read(self._fd, 64)
-                except OSError:
-                    pass
+    def _resend_v2_from(self, window: list[tuple[int, bytes]], seq_to_resend: int) -> None:
+        """Resend chunks in the active V2 window starting from seq_to_resend."""
+        for idx in range(len(window) - 1, -1, -1):
+            if window[idx][0] == seq_to_resend:
+                for _, pkt in window[idx:]:
+                    self.send_raw(pkt)
+                return
 
-        # Wait for the calculator's confirmation ACKs (0xFE 0x01)
-        # Expected sequence:
-        # 1. ACK for the final chunk (seq == final_seq and p_mid == message_id)
-        # 2. Final ACK indicating completion (seq == 0xFF and p_mid == message_id)
+    def send_v2_message(
+        self,
+        data: bytes,
+        message_id: int | None = None,
+        timeout_s: float = 5.0,
+    ) -> int:
+        """Send data using HP Prime V2 framing (CMD_APP 0xF7 0x03, etc.) and handle ACKs.
+
+        Splits data into V2 chunk reports, transmits them to the calculator,
+        and processes incoming ACK/NACK (0xFE) frames. Raises TimeoutError if
+        the final 0xFF confirmation is not received, or OSError/RuntimeError on
+        USB failure. Returns the number of transmitted chunks.
+        """
+        if self._fd is None:
+            raise RuntimeError("Device not open")
+
+        if message_id is None:
+            msg_id = self._v2_msg_id
+            self._v2_msg_id += 1
+        else:
+            msg_id = message_id
+
+        if not self._v2_negotiated:
+            self._negotiate_v2()
+
+        chunks = chunk_v2_payload(data, message_id=msg_id)
         final_seq = chunks[-1][1]
-        chunk_ack_received = False
         ack_received = False
+        final_p_pos = len(data) + 9
+        window: list[tuple[int, bytes]] = []
+        nack_retries = 0
+        max_nack_retries = 10
 
-        while True:
-            r, _, _ = select.select([self._fd], [], [], timeout_s)
-            if not r:
-                break
-
-            try:
-                report = os.read(self._fd, 64)
-            except OSError:
-                break
-
-            if not report:
-                break
-
-            # ACK frame check: report starts with 0xFE, command 0x01
-            if len(report) >= 4 and report[0] == 0xFE and report[1] == 0x01:
-                seq = report[2]
-                p_pos = struct.unpack_from("<I", report, 4)[0] if len(report) >= 8 else len(data) + 9
-                p_mid = struct.unpack_from("<I", report, 8)[0] if len(report) >= 12 else message_id
-
-                # Ignore keepalive or ACK frames where p_mid != message_id
-                if p_mid != message_id:
-                    continue
-
-                if seq == final_seq:
-                    chunk_ack_received = True
-                    continue
-
-                # Sequence 0xFF indicates full transfer and app registration completion
+        def _process_report(report: bytes) -> None:
+            nonlocal ack_received, final_p_pos, nack_retries
+            parsed = self._parse_v2_ack(report, len(data) + 9, msg_id)
+            if parsed is None:
+                return
+            cmd, seq, p_pos, p_mid = parsed
+            if p_mid != msg_id:
+                return
+            if cmd == 0x00 and 1 <= seq <= 0xFD:
+                nack_retries += 1
+                if nack_retries > max_nack_retries:
+                    raise RuntimeError(
+                        f"Demasiados reintentos NACK (secuencia {seq}) enviando a {self.hidraw_path}"
+                    )
+                self._resend_v2_from(window, seq)
+            elif cmd == 0x01:
                 if seq == 0xFF:
                     ack_received = True
+                    final_p_pos = p_pos
 
-                    try:
-                        # Host response ACK (replica of packets 629 and 631 in capture)
-                        host_ack = bytearray(65)
-                        host_ack[0] = 0x00  # Report ID
-                        host_ack[1] = 0xFE  # Byte 254
-                        host_ack[2] = 0x01  # ACK cmd
-                        host_ack[3] = 0xFF  # Final seq
-                        host_ack[4] = 0x00
-                        host_ack[5:9] = struct.pack("<I", 0x37)  # chunk 1 data size (55 bytes)
-                        host_ack[9:13] = struct.pack("<I", 6)
-                        host_ack[17:21] = struct.pack("<I", p_pos)
-                        host_ack[33:37] = struct.pack("<I", p_mid)
-                        host_ack[41:45] = bytes([0xA2, 0x81, 0x00, 0x00])
-                        self.send_raw(bytes(host_ack))
-                        time.sleep(0.01)
-                        self.send_raw(bytes(host_ack))
-                        time.sleep(0.05)
+        # Transmit all V2 chunks while handling any incoming ACK/NACK frames
+        for chunk in chunks:
+            window.append((chunk[1], chunk))
+            if len(window) > 253:
+                window.pop(0)
+            self.send_raw(chunk)
 
-                    except Exception:
-                        pass
-
+            while True:
+                r, _, _ = select.select([self._fd], [], [], 0.0)
+                if not r:
                     break
+                report = os.read(self._fd, 64)
+                if not report:
+                    raise RuntimeError(f"Conexión HID cerrada inesperadamente en {self.hidraw_path}")
+                _process_report(report)
+
+        # Wait for the calculator's final confirmation ACK (seq == 0xFF)
+        deadline = time.monotonic() + timeout_s
+        while not ack_received:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Tiempo de espera agotado esperando confirmación final (0xFF) en {self.hidraw_path}"
+                )
+            r, _, _ = select.select([self._fd], [], [], remaining)
+            if not r:
+                raise TimeoutError(
+                    f"Tiempo de espera agotado esperando confirmación final (0xFF) en {self.hidraw_path}"
+                )
+
+            report = os.read(self._fd, 64)
+            if not report:
+                raise RuntimeError(f"Conexión HID cerrada inesperadamente en {self.hidraw_path}")
+
+            parsed = self._parse_v2_ack(report, len(data) + 9, msg_id)
+            if parsed is not None and parsed[3] == msg_id:
+                if parsed[0] == 0x00 or (parsed[0] == 0x01 and parsed[1] == final_seq):
+                    deadline = time.monotonic() + timeout_s
+            _process_report(report)
+
+        try:
+            # Host response ACK (replica of captured V2 final sync ACK)
+            host_ack = bytearray(65)
+            host_ack[0] = 0x00
+            host_ack[1] = 0xFE
+            host_ack[2] = 0x01
+            host_ack[3] = 0xFF
+            host_ack[4] = 0x00
+            host_ack[5:9] = struct.pack("<I", 0x37)
+            host_ack[9:13] = struct.pack("<I", 6)
+            host_ack[17:21] = struct.pack("<I", final_p_pos)
+            host_ack[33:37] = struct.pack("<I", msg_id)
+            host_ack[41:45] = bytes([0xA2, 0x81, 0x00, 0x00])
+            self.send_raw(bytes(host_ack))
+            time.sleep(0.01)
+            self.send_raw(bytes(host_ack))
+            time.sleep(0.05)
+        except OSError:
+            pass
 
         return len(chunks)
 
@@ -360,7 +416,7 @@ class PrimeDevice:
             )
 
         packet = build_app_packet(name, app_directory)
-        return self.send_v2_message(packet, message_id=4)
+        return self.send_v2_message(packet)
 
     def _output_report_size(self) -> int:
         """Read the output report size from this hidraw node's HID descriptor."""
@@ -404,11 +460,11 @@ class PrimeDevice:
                     return bits // 8
         raise RuntimeError(f"No se encontró el tamaño del reporte HID de salida en {descriptor_path}")
 
-    def list_content(self, timeout_s: float = 0.5) -> list[PrimeCatalogEntry]:
+    def list_content(self, timeout_s: float = 2.0) -> list[PrimeCatalogEntry]:
         """Query memory catalog from the HP Prime using CMD_RECV_BACKUP (0xF9).
 
         Reads all file packets returned by the calculator until the stream ends.
-        Handles graceful recovery if the device resets its USB pipe at completion.
+        Raises TimeoutError on mid-entry stall or OSError on USB read failure.
         """
         if self._fd is None:
             raise RuntimeError("Device not open")
@@ -430,10 +486,7 @@ class PrimeDevice:
             r, _, _ = select.select([self._fd], [], [], t)
             if not r:
                 return None
-            try:
-                return os.read(self._fd, 64)
-            except OSError:
-                return None
+            return os.read(self._fd, 64)
 
         entries: list[PrimeCatalogEntry] = []
 
@@ -441,6 +494,9 @@ class PrimeDevice:
             first_chunk = _read_hid_chunk(timeout_s)
             if first_chunk is None:
                 break
+
+            if first_chunk and first_chunk[0] == 0xFE:
+                continue
 
             data = first_chunk[1:]  # strip seq byte
             if len(data) < 2:
@@ -455,7 +511,6 @@ class PrimeDevice:
             if len(data) < 6:
                 break
 
-            import struct
             size = struct.unpack_from(">I", data, 2)[0]
             expected_vtl_len = 6 + size
             expected_chunks = (expected_vtl_len + 62) // 63
@@ -463,8 +518,11 @@ class PrimeDevice:
             vtl_buf = bytearray(data)
             for _ in range(expected_chunks - 1):
                 rem_chunk = _read_hid_chunk(timeout_s)
-                if rem_chunk is not None:
-                    vtl_buf.extend(rem_chunk[1:])
+                if rem_chunk is None:
+                    raise TimeoutError(
+                        f"Transferencia incompleta leyendo catálogo desde {self.hidraw_path}"
+                    )
+                vtl_buf.extend(rem_chunk[1:])
 
             vtl_pkt = bytes(vtl_buf[:expected_vtl_len])
             entry = parse_file_packet(vtl_pkt)
